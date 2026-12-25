@@ -2,4 +2,7 @@ flask
 gunicorn
 joblib
 numpy
+pandas
+requests
+scipy
 scikit-learn
