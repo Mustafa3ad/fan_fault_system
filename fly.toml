@@ -1,10 +1,10 @@
-# fly.toml app configuration file generated for fan-fault-system-3id-eg on 2026-12-25T05:59:38Z
+# fly.toml app configuration file generated for fan-fault-system on 2026-12-25T06:39:22Z
 #
 # See https://docs.fly.io/reference/configuration for information about how to use this file.
 #
 
-app = 'fan-fault-system-3id-eg'
-primary_region = 'fra'
+app = 'fan-fault-system'
+primary_region = 'iad'
 
 [build]
 [http_service]
