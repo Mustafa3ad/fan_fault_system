@@ -13,14 +13,23 @@ from scipy.stats import kurtosis, skew
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 MODEL_PATH = os.path.join(BASE_DIR, "fan_fault_model_3classes.pkl")
-LOG_CSV_PATH = os.path.join(BASE_DIR, "results_log.csv")
-COLLECT_CSV_PATH = os.path.join(BASE_DIR, "collected_samples.csv")
+
+# استخدم DATA_DIR=/tmp في Fly.io لو مفيش Volume دائم، أو يظل BASE_DIR محلياً
+DATA_DIR = os.environ.get("DATA_DIR", BASE_DIR)
+os.makedirs(DATA_DIR, exist_ok=True)
+
+LOG_CSV_PATH = os.path.join(DATA_DIR, "results_log.csv")
+COLLECT_CSV_PATH = os.path.join(DATA_DIR, "collected_samples.csv")
 
 # إعدادات ThingSpeak (اترك THINGSPEAK_WRITE_API_KEY فارغاً لتعطيل الرفع مؤقتاً)
-THINGSPEAK_WRITE_API_KEY = os.environ.get("THINGSPEAK_WRITE_API_KEY", "")
+THINGSPEAK_WRITE_API_KEY = os.environ.get("THINGSPEAK_WRITE_API_KEY", "").strip()
 THINGSPEAK_URL = "https://api.thingspeak.com/update"
 THINGSPEAK_MIN_INTERVAL_S = 16.0  # قناة ThingSpeak المجانية تسمح بتحديث كل ~15 ثانية
+THINGSPEAK_TIMEOUT_S = float(os.environ.get("THINGSPEAK_TIMEOUT_S", "2.0"))
 _last_thingspeak_push = 0.0
+
+# مفتاح اختياري لحماية /reset على الكلاود (لو فارغ، يظل مفتوحاً للتجارب المحلية)
+RESET_API_KEY = os.environ.get("RESET_API_KEY", "").strip()
 
 # إعدادات أمان وتأكيد الأعطال قبل تفعيل الريلاي
 FAULT_STATES = {"Blade-Imbalance", "Imbalance-Loose-Base"}
@@ -35,13 +44,27 @@ ALLOWED_LABELS = {"Ideal", "Blade-Imbalance", "Imbalance-Loose-Base"}
 # حالة تتبع النوافذ المتتالية وحالة القفل لكل جهاز (device_id)
 _device_fault_tracker = {}
 
-bundle = joblib.load(MODEL_PATH)
-model = bundle["model"]
-scaler = bundle["scaler"]
-le = bundle["label_encoder"]
-feature_names = list(bundle["feature_names"])
-window_size = int(bundle.get("window_size", 200))
-fs = float(bundle.get("fs", 100.0))
+# تحميل آمن للموديل حتى لا يسقط عامل Gunicorn بصمت ويسبب 502 عند الإقلاع
+MODEL_LOAD_ERROR = None
+bundle = None
+model = None
+scaler = None
+le = None
+feature_names = []
+window_size = 200
+fs = 100.0
+
+try:
+    bundle = joblib.load(MODEL_PATH)
+    model = bundle["model"]
+    scaler = bundle["scaler"]
+    le = bundle["label_encoder"]
+    feature_names = list(bundle["feature_names"])
+    window_size = int(bundle.get("window_size", 200))
+    fs = float(bundle.get("fs", 100.0))
+except Exception as exc:
+    MODEL_LOAD_ERROR = str(exc)
+    print(f"[MODEL LOAD ERROR] {MODEL_PATH}: {exc}")
 
 STATE_CODE_MAP = {
     "Ideal": 0,
@@ -50,6 +73,17 @@ STATE_CODE_MAP = {
 }
 
 app = Flask(__name__)
+
+
+def _model_ready():
+    return MODEL_LOAD_ERROR is None and model is not None and scaler is not None and le is not None
+
+
+def _is_reset_authorized():
+    if not RESET_API_KEY:
+        return True
+    provided = request.headers.get("X-API-Key", "").strip()
+    return provided == RESET_API_KEY
 
 
 def print_time_response(device_id, fault_label, windows_count, response_time_s):
@@ -250,7 +284,7 @@ def push_to_thingspeak(state_label, confidence, rms_val, dom_freq):
                 "field3": round(confidence * 100.0, 2),
                 "field4": round(dom_freq, 2),
             },
-            timeout=4,
+            timeout=THINGSPEAK_TIMEOUT_S,
         )
         if resp.status_code == 200 and resp.text.strip().isdigit() and int(resp.text.strip()) > 0:
             _last_thingspeak_push = now
@@ -262,13 +296,24 @@ def push_to_thingspeak(state_label, confidence, rms_val, dom_freq):
 
 @app.route("/health", methods=["GET"])
 def health():
+    if not _model_ready():
+        return jsonify({
+            "status": "error",
+            "model_ready": False,
+            "model_load_error": MODEL_LOAD_ERROR,
+            "data_dir": DATA_DIR,
+        }), 503
+
     return jsonify({
         "status": "ok",
+        "model_ready": True,
         "model_name": bundle.get("model_name", "HistGradientBoosting"),
         "classes": list(le.classes_),
         "window_size": window_size,
         "fs": fs,
+        "data_dir": DATA_DIR,
         "collect_csv": COLLECT_CSV_PATH,
+        "results_csv": LOG_CSV_PATH,
         "allowed_labels": sorted(ALLOWED_LABELS),
         "relay_guards": {
             "confirm_windows": CONFIRM_WINDOWS,
@@ -284,6 +329,9 @@ def health():
 
 @app.route("/reset", methods=["POST"])
 def reset_fault():
+    if not _is_reset_authorized():
+        return jsonify({"error": "Unauthorized"}), 401
+
     payload = request.get_json(force=True, silent=True) or {}
     device_id = payload.get("device_id")
     if device_id:
@@ -346,6 +394,12 @@ def collect():
 
 @app.route("/predict", methods=["POST"])
 def predict():
+    if not _model_ready():
+        return jsonify({
+            "error": "Model not loaded",
+            "model_load_error": MODEL_LOAD_ERROR,
+        }), 503
+
     now_s = time.time()
     payload = request.get_json(force=True, silent=True) or {}
     samples = payload.get("samples", [])
@@ -427,7 +481,8 @@ def predict():
 
 
 if __name__ == "__main__":
-    print(f"Starting Fan Fault Server on port 5000 | Model: {MODEL_PATH}")
+    port = int(os.environ.get("PORT", 8080))
+    print(f"Starting Fan Fault Server on port {port} | Model: {MODEL_PATH}")
     print(f"Logging predictions to: {LOG_CSV_PATH}")
     print(f"Collecting labeled windows to: {COLLECT_CSV_PATH}")
-    app.run(host="0.0.0.0", port=5000, debug=False)
+    app.run(host="0.0.0.0", port=port, debug=False)
